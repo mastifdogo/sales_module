@@ -135,6 +135,15 @@ businesses, invoice separately. Each organization's admins fill in
 
 ### Changes
 
+- **0.24.0**: scheduled sends. *Email* on an invoice, quote or estimate
+  has **Send later**: pick a date and time and Sales emails it then, through
+  the same path as *Send now* (a draft invoice is issued when it goes out, a
+  draft quote or estimate becomes sent, the PDF is filed). One email waits
+  per document; *Email* again to change it or send it now, or *Cancel
+  scheduled email*. The new **Scheduled** tab lists what is waiting and
+  what failed; a failed one also puts a to-do on the dashboard. Sales
+  checks every minute in every organization. If Ledger stops in the middle
+  of a send, that email is marked failed rather than sent twice.
 - **0.23.2**: no back links on the pages ("← Customers", "← Invoices" and
   the like are gone): Ledger's own Back button, in its sidebar, now steps
   through the views of Sales as through Ledger's pages. Needs Ledger 0.35.4.
@@ -481,6 +490,11 @@ secret field in Ledger's form and is never sent back to the browser.
   credits. Or click *+ Billable items* on any of their invoices and tick the
   credit: it is added as a negative line. Until it is on an invoice, a
   credit memo can be edited (*Edit*: it is reposted) or voided.
+- **Send later**: in the *Email* dialog, tick *Send later* and choose when.
+  The To, Cc, subject and message are kept as you typed them. It can be
+  scheduled while email isn't set up yet; it goes out once it is (and fails,
+  with a to-do on the dashboard, if it still isn't when it's due). The
+  **Scheduled** tab lists every waiting email.
 - **Quotes and estimates**: *Email* (or *Mark as sent*), then *Accepted* or
   *Declined*. *Convert to invoice* creates a draft invoice with the same
   lines and tax rates, linked both ways. Sent quotes stay editable until
@@ -497,7 +511,11 @@ Everything the page does is available under `/api/v1/m/sales` with a Ledger
 login:
 
 - `invoices`, `quotes`, `estimates`: list, create, read, update, delete, plus
-  `/:id/pdf`, `/:id/send`, `/:id/duplicate`. A list returns a page:
+  `/:id/pdf`, `/:id/send`, `/:id/duplicate`, and `/:id/schedule` (`PUT`
+  `{ send_at, to?, cc?, subject?, message? }` with `send_at` an ISO date and
+  time with its zone, in the future and within a year; `DELETE` cancels;
+  the document's `scheduled_send` shows it); `scheduled-sends` lists every
+  waiting or failed one. A list returns a page:
   `?limit=` (1 to 500, 500 if left out) and `?offset=`, answered with
   `data`, `total`, `limit`, `offset` and `has_more`
 - invoices also have `/:id/issue`, `/:id/void` and `/:id/payments`

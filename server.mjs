@@ -17,6 +17,7 @@ import { billableItems } from "./server/billable.mjs";
 import { paymentRoutes } from "./server/payments.mjs";
 import { projectRoutes } from "./server/projects.mjs";
 import { rootRoutes } from "./server/root.mjs";
+import { scheduledSends } from "./server/schedule.mjs";
 import { searchProvider } from "./server/search.mjs";
 import { settingsRoutes } from "./server/settings.mjs";
 import { entryTags } from "./server/tags.mjs";
@@ -43,6 +44,8 @@ export default async function register(ctx) {
 	const customers = customerRoutes(routes, h);
 	const docs = documentRoutes(routes, h, mail, tags);
 	paymentRoutes(routes, h, docs);
+	// Emails of documents scheduled for later.
+	const schedule = scheduledSends(routes, h, mail, docs, dashboard);
 	const creditMemos = creditMemoRoutes(routes, h);
 	rootRoutes(routes, h);
 	projectRoutes(routes, h, billableItems(ctx, h));
@@ -57,11 +60,13 @@ export default async function register(ctx) {
 		await docs.makeClearingAccounts(org);
 		await docs.recover(org);
 		await creditMemos.recover(org);
+		await schedule.recover(org);
 	});
 	// An invoice tagged paid (or no longer) by a person or another module, on its entry or its
 	// filed PDF: its lists and reminders follow, in the organization it was tagged in.
 	tags.listen((org) => dashboard.schedule(org?.id));
 	// The first sync also tags the invoices issued before the tags existed.
 	dashboard.start();
+	schedule.start();
 	ctx.log.info("sales module ready", { dashboard: Boolean(ctx.dashboard) });
 }

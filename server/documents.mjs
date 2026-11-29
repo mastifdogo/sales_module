@@ -266,6 +266,14 @@ export function documentRoutes(ctx, h, mail, tags) {
 			q(`SELECT id, payment_date::text, amount_cents, method, reference, journal_entry_id, matched_entry_id, created_by, created_at FROM ${T("payments")} WHERE document_id = $1 ORDER BY payment_date, id`, [did]),
 			q(`SELECT id, recipients, subject, ok, error, sent_by, sent_at FROM ${T("email_log")} WHERE document_id = $1 ORDER BY id DESC LIMIT 50`, [did]),
 		]);
+		// The email waiting to go out later, or the last scheduled one that failed (until it's
+		// rescheduled, cancelled or the document is emailed).
+		const sched = await q(
+			`SELECT id, send_at, to_emails, cc_emails, subject, message, status, error, scheduled_by, created_at, finished_at FROM ${T("scheduled_sends")}
+			  WHERE document_id = $1 AND status IN ('pending', 'sending', 'failed') ORDER BY id DESC LIMIT 1`,
+			[did],
+		);
+		doc.scheduled_send = sched.rows[0] && (sched.rows[0].status !== "failed" || !doc.sent_at || doc.sent_at < sched.rows[0].finished_at) ? sched.rows[0] : null;
 		doc.lines = lines.rows.map((l) => ({ ...l, quantity_text: formatDecimal(l.quantity, 3), tax_ids: l.taxes.map((t) => t.id) }));
 		doc.payments = payments.rows;
 		doc.emails = emails.rows;
@@ -732,6 +740,58 @@ ${paras}
 </div></body></html>`;
 	}
 
+	/**
+	 * Emails a document with its PDF: now (POST /:id/send) or when a scheduled send is due
+	 * (schedule.mjs, with `user` a stand-in { username } of whoever scheduled it). `o` may
+	 * hold to, cc, subject and message; what's missing comes from emailDefaults(). A draft
+	 * invoice is issued first; a draft quote or estimate becomes "sent".
+	 */
+	async function sendDocument(did, kind, o, user) {
+		const s = await loadSettings();
+		let doc = await getDocument(did, kind);
+		if (["void", "declined", "converted"].includes(doc.status)) throw conflict(`this ${kind} is ${doc.status}`);
+		const d = emailDefaults(doc, s);
+		const to = mail.addresses(o.to ?? d.to, "to", true);
+		const cc = mail.addresses(o.cc ?? d.cc, "cc", false);
+		const subject = o.subject === undefined || o.subject === null ? d.subject : text(o, "subject", 300, { required: true });
+		const message = o.message === undefined || o.message === null ? d.message : text(o, "message", 10000, { multiline: true });
+		const st = await mail.status(s);
+		if (!st.ready) throw conflict(st.problem);
+		if (kind === "invoice" && doc.status === "draft") doc = await issueInvoice(did, user);
+
+		const recipients = [...to, ...cc].join(", ");
+		const pdf = renderDocumentPdf(doc, s);
+		try {
+			await mail.deliver(s, {
+				to,
+				cc,
+				bcc: [],
+				subject,
+				text: message + "\n\n" + summaryRows(doc).map(([k, v]) => `${k}: ${v}`).join("\n") + "\n",
+				html: emailHtml(message, doc),
+				attachments: [{ filename: pdfName(doc), contentType: "application/pdf", content: pdf }],
+			});
+		} catch (e) {
+			const msg = e instanceof ctx.HttpError ? e.message : `sending failed: ${e.message}`;
+			await q(`INSERT INTO ${T("email_log")} (document_id, recipients, subject, ok, error, sent_by) VALUES ($1, $2, $3, false, $4, $5)`, [did, recipients, subject, msg.slice(0, 1000), user.username]);
+			ctx.log.warn("email failed", { document: did, err: e.message });
+			throw e instanceof ctx.HttpError ? e : new ctx.HttpError(502, msg);
+		}
+		await q(`INSERT INTO ${T("email_log")} (document_id, recipients, subject, ok, sent_by) VALUES ($1, $2, $3, true, $4)`, [did, recipients, subject, user.username]);
+		await q(`UPDATE ${T("documents")} SET sent_at = now(), status = CASE WHEN kind <> 'invoice' AND status = 'draft' THEN 'sent' ELSE status END WHERE id = $1`, [did]);
+		// Sent now by hand: a send that was waiting for later has been done.
+		// (A failed one is done with as well.) The one being sent by schedule.mjs is "sending" and stays.
+		await q(
+			`UPDATE ${T("scheduled_sends")} SET status = 'cancelled', error = CASE WHEN status = 'failed' THEN error ELSE 'sent by hand before it was due' END, finished_at = coalesce(finished_at, now())
+			  WHERE document_id = $1 AND status IN ('pending', 'failed')`,
+			[did],
+		);
+		ctx.log.info("document emailed", { document: did, kind, to: recipients, user: user.username });
+		// What was sent is what's on file.
+		await filePdf(await getDocument(did), pdf, user);
+		return getDocument(did);
+	}
+
 	// ---- routes, per kind ----------------------------------------------------------------------
 
 	for (const [kind, K] of Object.entries(KINDS)) {
@@ -763,7 +823,8 @@ ${paras}
 			const [{ rows }, count] = await Promise.all([
 				q(
 					`SELECT d.id, d.kind, d.number, d.status, d.issue_date::text, d.due_date::text, d.currency, d.total_cents, d.paid_cents,
-					        d.sent_at, d.customer_id, d.status = 'open' AND d.paid_by_tag AS paid_by_tag, c.name AS customer_name, c.company AS customer_company${from}
+					        d.sent_at, d.customer_id,
+					        (SELECT s.send_at FROM ${T("scheduled_sends")} s WHERE s.document_id = d.id AND s.status = 'pending') AS scheduled_at, d.status = 'open' AND d.paid_by_tag AS paid_by_tag, c.name AS customer_name, c.company AS customer_company${from}
 					  ORDER BY d.issue_date DESC, d.id DESC
 					  LIMIT $7::int OFFSET $8::int`,
 					[...params, limit, offset],
@@ -867,46 +928,7 @@ ${paras}
 
 		ctx.route("GET", `${base}/:id/email`, async (req) => emailDefaults(await getDocument(docId(req), kind), await loadSettings()));
 
-		ctx.route("POST", `${base}/:id/send`, async (req) => {
-			const did = docId(req);
-			const o = body(req);
-			const s = await loadSettings();
-			let doc = await getDocument(did, kind);
-			if (["void", "declined", "converted"].includes(doc.status)) throw conflict(`this ${kind} is ${doc.status}`);
-			const d = emailDefaults(doc, s);
-			const to = mail.addresses(o.to ?? d.to, "to", true);
-			const cc = mail.addresses(o.cc ?? d.cc, "cc", false);
-			const subject = o.subject === undefined ? d.subject : text(o, "subject", 300, { required: true });
-			const message = o.message === undefined ? d.message : text(o, "message", 10000, { multiline: true });
-			const st = await mail.status(s);
-			if (!st.ready) throw conflict(st.problem);
-			if (isInvoice && doc.status === "draft") doc = await issueInvoice(did, req.user);
-
-			const recipients = [...to, ...cc].join(", ");
-			const pdf = renderDocumentPdf(doc, s);
-			try {
-				await mail.deliver(s, {
-					to,
-					cc,
-					bcc: [],
-					subject,
-					text: message + "\n\n" + summaryRows(doc).map(([k, v]) => `${k}: ${v}`).join("\n") + "\n",
-					html: emailHtml(message, doc),
-					attachments: [{ filename: pdfName(doc), contentType: "application/pdf", content: pdf }],
-				});
-			} catch (e) {
-				const msg = e instanceof ctx.HttpError ? e.message : `sending failed: ${e.message}`;
-				await q(`INSERT INTO ${T("email_log")} (document_id, recipients, subject, ok, error, sent_by) VALUES ($1, $2, $3, false, $4, $5)`, [did, recipients, subject, msg.slice(0, 1000), req.user.username]);
-				ctx.log.warn("email failed", { document: did, err: e.message });
-				throw e instanceof ctx.HttpError ? e : new ctx.HttpError(502, msg);
-			}
-			await q(`INSERT INTO ${T("email_log")} (document_id, recipients, subject, ok, sent_by) VALUES ($1, $2, $3, true, $4)`, [did, recipients, subject, req.user.username]);
-			await q(`UPDATE ${T("documents")} SET sent_at = now(), status = CASE WHEN kind <> 'invoice' AND status = 'draft' THEN 'sent' ELSE status END WHERE id = $1`, [did]);
-			ctx.log.info("document emailed", { document: did, kind, to: recipients, user: req.user.username });
-			// What was sent is what's on file.
-			await filePdf(await getDocument(did), pdf, req.user);
-			return getDocument(did);
-		});
+		ctx.route("POST", `${base}/:id/send`, async (req) => sendDocument(docId(req), kind, body(req), req.user));
 
 		if (isInvoice) invoiceRoutes(base, docId);
 		else quoteRoutes(kind, base, docId);
@@ -1061,6 +1083,7 @@ ${paras}
 		recordPayment,
 		deletePayment,
 		getDocument,
+		sendDocument,
 		/** The account an issued invoice's receivable line sits in (where a payment on it is credited). */
 		receivableOf: async (did) => receivable.ofInvoice(await getDocument(did, "invoice"), await loadSettings()),
 		makeClearingAccounts,

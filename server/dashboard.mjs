@@ -29,7 +29,8 @@ export function dashboardSync(ctx, h, tags) {
 	/** The to-dos that should be open now, by key. */
 	async function wantedTodos() {
 		const { rows } = await q(
-			`SELECT d.id, d.kind, d.number, d.status, d.issue_date::text, d.due_date::text, d.sent_at, c.name AS customer
+			`SELECT d.id, d.kind, d.number, d.status, d.issue_date::text, d.due_date::text, d.sent_at, c.name AS customer,
+			        EXISTS (SELECT 1 FROM ${T("scheduled_sends")} s WHERE s.document_id = d.id AND s.status IN ('pending', 'sending')) AS scheduled
 			   FROM ${T("documents")} d JOIN ${CUSTOMERS} c ON c.id = d.customer_id
 			  WHERE (d.kind = 'invoice' AND d.status = 'open' AND d.sent_at IS NULL)
 			     OR (d.kind <> 'invoice' AND d.status = 'sent')
@@ -40,7 +41,7 @@ export function dashboardSync(ctx, h, tags) {
 		for (const r of rows) {
 			const label = KINDS[r.kind].label.toLowerCase();
 			if (r.kind === "invoice") {
-				todos.set(`send-${r.id}`, { title: `Send invoice ${r.number} to ${r.customer}`.slice(0, 200), body: "Issued but not emailed yet.", due: r.issue_date, link: openLink(`invoices/${r.id}`) });
+				todos.set(`send-${r.id}`, { title: `Send invoice ${r.number} to ${r.customer}`.slice(0, 200), body: r.scheduled ? "Issued, and scheduled to be emailed." : "Issued but not emailed yet.", due: r.issue_date, link: openLink(`invoices/${r.id}`) });
 			} else {
 				todos.set(`follow-up-${r.id}`, { title: `Follow up on ${label} ${r.number} for ${r.customer}`.slice(0, 200), body: `Valid until ${r.due_date}.`, due: r.due_date, link: openLink(`${KINDS[r.kind].plural}/${r.id}`) });
 			}
@@ -54,6 +55,23 @@ export function dashboardSync(ctx, h, tags) {
 				body: "Bank deposits that may pay open invoices. Nothing is applied until someone approves it.",
 				due: null,
 				link: openLink("payments"),
+			});
+		}
+		// Scheduled emails that didn't go out wait for a person to look at them.
+		const failed = await q(
+			`SELECT s.document_id, d.kind, d.number, c.name AS customer, s.error
+			   FROM ${T("scheduled_sends")} s JOIN ${T("documents")} d ON d.id = s.document_id JOIN ${CUSTOMERS} c ON c.id = d.customer_id
+			  WHERE s.status = 'failed' AND (d.sent_at IS NULL OR d.sent_at < s.finished_at)
+			  ORDER BY s.finished_at DESC`,
+		);
+		if (failed.rows.length > 0) {
+			const f = failed.rows[0];
+			const one = failed.rows.length === 1;
+			todos.set("scheduled-failed", {
+				title: (one ? `Scheduled email of ${KINDS[f.kind].label.toLowerCase()} ${f.number} to ${f.customer} failed` : `${failed.rows.length} scheduled emails failed`).slice(0, 200),
+				body: (one ? f.error : failed.rows.slice(0, 10).map((r) => `${r.number} – ${r.customer}: ${r.error}`).join("\n")).slice(0, 2000),
+				due: null,
+				link: openLink(one ? `${KINDS[f.kind].plural}/${f.document_id}` : "scheduled"),
 			});
 		}
 		// Customers from before 0.7.0 wait for a person to approve moving them
@@ -122,7 +140,7 @@ export function dashboardSync(ctx, h, tags) {
 		// A to-do whose document moved on (emailed, decided, deleted) is done.
 		for (const i of existing) {
 			if (wanted.has(i.key) || i.closed_at) continue;
-			if (/^(send|follow-up)-\d+$/.test(i.key) || i.key === "payment-suggestions" || i.key === "customer-imports" || i.key === "customers-move") await d.complete(i.key);
+			if (/^(send|follow-up)-\d+$/.test(i.key) || i.key === "payment-suggestions" || i.key === "scheduled-failed" || i.key === "customer-imports" || i.key === "customers-move") await d.complete(i.key);
 		}
 	}
 

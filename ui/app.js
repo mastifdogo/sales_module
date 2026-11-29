@@ -104,6 +104,12 @@ function addDays(date, days) {
 	return d.toISOString().slice(0, 10);
 }
 const when = (ts) => (ts ? new Date(ts).toLocaleString() : "");
+/** A time as a datetime-local field's value, in this browser's time zone. */
+function localInput(ts) {
+	const d = new Date(ts);
+	const p = (n) => String(n).padStart(2, "0");
+	return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}T${p(d.getHours())}:${p(d.getMinutes())}`;
+}
 
 function badge(doc) {
 	let s = doc.status;
@@ -241,6 +247,7 @@ const routes = [
 	[/^\/credit-memos\/(\d+)$/, (m) => creditMemoView(m[1])],
 	[/^\/categories$/, () => categoryList()],
 	[/^\/payments$/, () => paymentsView()],
+	[/^\/scheduled$/, () => scheduledView()],
 ];
 
 // The view is the address after "#" (#/invoices/31), so Ledger's Back button
@@ -302,7 +309,12 @@ async function docList(kind, qs = new URLSearchParams()) {
 			h("td", {}, d.customer_name, d.customer_company ? h("div", { class: "muted" }, d.customer_company) : null),
 			h("td", {}, d.issue_date),
 			h("td", {}, d.due_date),
-			h("td", {}, badge(d), d.sent_at ? h("div", { class: "muted", title: when(d.sent_at) }, "emailed") : null),
+			h(
+				"td",
+				{},
+				badge(d),
+				d.scheduled_at ? h("div", { class: "muted", title: `Scheduled to be emailed ${when(d.scheduled_at)}` }, "scheduled") : d.sent_at ? h("div", { class: "muted", title: when(d.sent_at) }, "emailed") : null,
+			),
 			h("td", { class: "num" }, money(d.total_cents, d.currency)),
 			isInvoice ? h("td", { class: "num" }, d.status === "void" ? "—" : money(BigInt(d.total_cents) - BigInt(d.paid_cents))) : null,
 		);
@@ -1363,7 +1375,26 @@ async function docView(kind, id) {
 	if (isInvoice && Number(doc.paid_cents)) totalRows.push(h("tr", {}, h("td", {}, "Paid"), h("td", { class: "num" }, "-" + money(doc.paid_cents))));
 	if (isInvoice && doc.status !== "void") totalRows.push(h("tr", { class: "total" }, h("td", {}, "Balance due"), h("td", { class: "num" }, money(doc.balance_cents, doc.currency))));
 
+	const sched = doc.scheduled_send;
+	if (sched && sched.status !== "sending" && settings.role !== "viewer") {
+		actions.push(
+			act(sched.status === "failed" ? "Dismiss failed email" : "Cancel scheduled email", async () => {
+				if (sched.status === "pending" && !confirm(`Cancel the email scheduled for ${when(sched.send_at)}?`)) return;
+				await api(`${path}/schedule`, { method: "DELETE" });
+				flash(sched.status === "failed" ? "Dismissed." : "Scheduled email cancelled.");
+				reload();
+			}),
+		);
+	}
 	const details = [
+		sched
+			? [
+					sched.status === "failed" ? "Scheduled email failed" : "Scheduled email",
+					sched.status === "failed"
+						? h("span", { style: "color:var(--danger)" }, `${when(sched.send_at)}: ${sched.error}`)
+						: `${when(sched.send_at)}${sched.status === "sending" ? " (sending now)" : ""}, to ${sched.to_emails || doc.customer.email || "the customer"} · scheduled by ${sched.scheduled_by}`,
+				]
+			: null,
 		[K.date, doc.issue_date],
 		[K.due, doc.due_date],
 		["Currency", doc.currency],
@@ -1469,38 +1500,113 @@ async function docView(kind, id) {
 
 async function sendDialog(doc, settings, done) {
 	const K = KINDS[doc.kind];
-	if (!settings.email_ready) {
-		flash(settings.email.problem, "error");
-		return;
-	}
 	const d = await api(`/${K.plural}/${doc.id}/email`);
 	const draftInvoice = doc.kind === "invoice" && doc.status === "draft";
+	// A scheduled email waiting: the dialog shows what it will send, to change or send now.
+	const sched = doc.scheduled_send?.status === "pending" ? doc.scheduled_send : null;
+	const pick = (k, col) => (sched && sched[col] !== null ? sched[col] : d[k]);
+	const later = h("input", { type: "checkbox", name: "later", checked: Boolean(sched) || !settings.email_ready });
+	const at = input("send_at", sched ? localInput(sched.send_at) : "", { type: "datetime-local", min: localInput(Date.now()) });
+	const submit = h("button", { class: "primary", type: "submit" });
+	const whenRow = field("Send at", at);
+	const draw = () => {
+		whenRow.hidden = !later.checked;
+		at.required = later.checked;
+		submit.textContent = later.checked ? (sched ? "Reschedule" : "Schedule") : "Send now";
+		submit.disabled = !later.checked && !settings.email_ready;
+	};
+	later.onchange = draw;
+	if (!sched && !at.value) {
+		// Tomorrow at 9:00, a usual time to send.
+		const t = new Date();
+		t.setDate(t.getDate() + 1);
+		t.setHours(9, 0, 0, 0);
+		at.value = localInput(t);
+	}
 	const form = h(
 		"form",
 		{ method: "dialog" },
 		h("h2", {}, draftInvoice ? `Issue and email ${doc.number}` : `Email ${K.label.toLowerCase()} ${doc.number}`),
-		field("To", input("to", d.to, { required: true, placeholder: "name@example.com" })),
-		field("Cc", input("cc", d.cc)),
-		field("Subject", input("subject", d.subject, { required: true, maxlength: 300 })),
-		field("Message", textarea("message", d.message, { rows: 8 })),
+		settings.email_ready ? null : h("p", { class: "hint", style: "color:var(--danger)" }, settings.email.problem, " It can be scheduled now and goes out once email works."),
+		field("To", input("to", pick("to", "to_emails"), { required: true, placeholder: "name@example.com" })),
+		field("Cc", input("cc", pick("cc", "cc_emails"))),
+		field("Subject", input("subject", pick("subject", "subject"), { required: true, maxlength: 300 })),
+		field("Message", textarea("message", pick("message", "message"), { rows: 8 })),
+		h("label", { class: "check" }, later, " Send later"),
+		whenRow,
 		h(
 			"p",
 			{ class: "hint" },
-			`The ${K.label.toLowerCase()} PDF is attached. Sent from ${settings.email.from}${settings.bcc_self ? ", with a copy to you" : ""}.`,
-			draftInvoice ? " Sending issues the draft first." : doc.status === "draft" ? " It will be marked as sent." : "",
+			`The ${K.label.toLowerCase()} PDF is attached. Sent from ${settings.email.from || "Ledger's mailbox"}${settings.bcc_self ? ", with a copy to you" : ""}.`,
+			draftInvoice ? " Sending issues the draft first (when it goes out, if scheduled)." : doc.status === "draft" ? " It will be marked as sent." : "",
+			sched ? ` Scheduled for ${when(sched.send_at)} by ${sched.scheduled_by}; sending now cancels that.` : "",
 		),
-		h("div", { class: "actions" }, h("button", { class: "primary", type: "submit" }, "Send"), h("button", { type: "button", onclick: closeDialog }, "Cancel")),
+		h("div", { class: "actions" }, submit, h("button", { type: "button", onclick: closeDialog }, "Cancel")),
 	);
+	draw();
 	form.onsubmit = (e) => {
 		e.preventDefault();
 		busy(e.submitter, async () => {
-			const r = await api(`/${K.plural}/${doc.id}/send`, { method: "POST", body: formData(form) });
-			closeDialog();
-			flash(`${K.label} ${r.number} sent to ${form.to.value}.`);
+			const { later: _later, send_at, ...fields } = formData(form);
+			if (later.checked) {
+				const t = new Date(send_at);
+				if (Number.isNaN(t.getTime())) throw new Error("Choose when to send it.");
+				await api(`/${K.plural}/${doc.id}/schedule`, { method: "PUT", body: { ...fields, send_at: t.toISOString() } });
+				closeDialog();
+				flash(`${K.label} ${doc.number} will be emailed to ${form.to.value} ${when(t)}.`);
+			} else {
+				const r = await api(`/${K.plural}/${doc.id}/send`, { method: "POST", body: fields });
+				closeDialog();
+				flash(`${K.label} ${r.number} sent to ${form.to.value}.`);
+			}
 			done();
 		});
 	};
 	openDialog(form);
+}
+
+/** Every email waiting to go out, and scheduled ones that failed. */
+async function scheduledView() {
+	const { data } = await api("/scheduled-sends");
+	const settings = await api("/settings");
+	const cancel = (r) =>
+		h(
+			"button",
+			{
+				onclick: (e) => {
+					e.stopPropagation();
+					busy(e.currentTarget, async () => {
+						if (r.status === "pending" && !confirm(`Cancel the email of ${r.number} scheduled for ${when(r.send_at)}?`)) return;
+						await api(`/${KINDS[r.kind].plural}/${r.document_id}/schedule`, { method: "DELETE" });
+						flash(r.status === "failed" ? "Dismissed." : "Scheduled email cancelled.");
+						scheduledView().catch(fail);
+					});
+				},
+			},
+			r.status === "failed" ? "Dismiss" : "Cancel",
+		);
+	render(
+		h("h1", {}, "Scheduled emails"),
+		settings.email_ready ? null : h("p", { class: "hint", style: "color:var(--danger)" }, settings.email.problem),
+		h("p", { class: "hint" }, "Invoices, quotes and estimates set to be emailed later (from Email → Send later on a document). Sales checks every minute and sends what is due through Ledger's mailbox."),
+		table(
+			["Send at", "Document", "Customer", "To", "Status", ""],
+			data.length
+				? data.map((r) =>
+						h(
+							"tr",
+							rowLink(docHref({ kind: r.kind, id: r.document_id })),
+							h("td", {}, when(r.send_at)),
+							h("td", {}, `${KINDS[r.kind].label} ${r.number}`),
+							h("td", {}, r.customer_name),
+							h("td", {}, r.to_emails || h("span", { class: "muted" }, "the customer's email")),
+							h("td", r.status === "failed" ? { style: "color:var(--danger)" } : {}, r.status === "failed" ? `failed: ${r.error}` : r.status === "sending" ? "sending now" : `waiting · by ${r.scheduled_by}`),
+							h("td", {}, r.status === "sending" || settings.role === "viewer" ? null : cancel(r)),
+						),
+					)
+				: [h("tr", {}, h("td", { colspan: 6, class: "muted" }, "Nothing scheduled."))],
+		),
+	);
 }
 
 function paymentDialog(doc, done) {

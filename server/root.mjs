@@ -25,7 +25,7 @@ export function rootRoutes(ctx, h) {
 		const { rows } = await q(`SELECT id, kind, number FROM ${T("documents")} WHERE id = $1`, [String(did)]);
 		const doc = rows[0];
 		if (!doc) throw notFound("document");
-		for (const t of ["document_lines", "payments", "email_log"]) {
+		for (const t of ["document_lines", "payments", "email_log", "scheduled_sends"]) {
 			for (const r of (await q(`SELECT id FROM ${T(t)} WHERE document_id = $1`, [String(did)])).rows) await root.remove(req, t, r.id);
 		}
 		// Other documents pointing at it (the quote it came from, the invoice it became).
