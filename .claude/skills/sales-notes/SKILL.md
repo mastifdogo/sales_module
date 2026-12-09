@@ -1,137 +1,39 @@
 ---
-name: ledger-module
-description: Work on this Ledger module (a plugin for the Ledger bookkeeping app, installed from this GitHub repository): add features, fix bugs, update it for new Ledger versions, check it, and release it. Use for any change to this repository's module code, manifest, migrations, UI or releases.
+name: sales-notes
+description: "Notes on this repository's Ledger module: Sales (id sales, schema mod_sales), invoices, quotes, estimates and credit memos with GST and other sales taxes, customers (in Ledger's shared entities), sales categories tracked to revenue accounts, billable costs, projects, payments and deposit matching, PDFs filed in Ledger's Documents and emailed through Ledger's mailbox, posting invoices and payments to the books. Use together with claudeskills:ledger-module for any change to this repository's module code, manifest, migrations, UI or releases."
 ---
 
-# Working on this Ledger module
+# Sales module: what is specific to it
 
-This repository is a **Ledger module**: `ledger-module.json` (manifest),
-`server.mjs` (runs inside the Ledger server), `ui/` (its page in Ledger) and
-`migrations/` (SQL in its own schema). Ledger installs the latest GitHub
-Release of this repository. Ledger itself is
-[mastifdogo/Bookeeping](https://github.com/mastifdogo/Bookeeping).
+Use the general `claudeskills:ledger-module` skill for Ledger-module work in
+general (push and release rules, the module API, checks); this file adds
+only what is specific to this module.
 
-## Push to `main` without asking
-
-**When work on this module is finished and its checks pass, commit and push
-it to `main` of this repository straight away. Do not ask "shall I push?",
-do not wait for a go-ahead, do not leave it on a branch, and do not open a
-pull request.** The owner has asked for this as a standing rule: every
-finished change goes to `main`, where the release workflow publishes the new
-version. Asking first is the mistake.
-
-- Bump `version` in `ledger-module.json` in the same push, so it releases.
-- After pushing, say what was pushed and the new version; don't ask whether
-  to release it, it already is.
-- If your environment gives you a different work branch, push there as it
-  requires and then to `main` as well.
-- Don't push only if: the checks fail; the user said in this conversation
-  not to; or the change belongs in Ledger's repository, not this one.
-
-## 1. Get a Ledger checkout and read the module API
-
-The API reference and the full workflow live in the Ledger repository.
-
-- Use `$LEDGER_DIR`, a sibling checkout (`../Accounting`, `../Bookeeping`),
-  or clone one: `git clone --depth 1 https://github.com/mastifdogo/Bookeeping /tmp/ledger-for-modules`
-  (`scripts/check.sh` does this for you).
-- Read **`<ledger>/docs/MODULE_LLM_CONTEXT.md`** in full before changing
-  anything: manifest, `ctx` API and return shapes, `ctx.settings`,
-  `ctx.dashboard`, `ctx.llm`, `ctx.mail`, `ctx.documents`, `ctx.search`, roles, migrations,
-  UI and security rules.
-- Then follow **`<ledger>/.claude/skills/ledger-module/SKILL.md`** (design
-  rules, implementation rules, checks, publishing). Treat this repository as
-  the module directory it talks about. Where the docs and Ledger's code
-  disagree, the code wins (`backend/src/module-host.ts`, `modules.ts`,
-  `module-settings.ts`).
-
-Set `"ledger": ">=x.y.z"` in the manifest to the oldest Ledger with every
-feature the module uses (the context file says which version added what;
-`git -C <ledger> describe --tags --abbrev=0` is the latest release).
-
-## 2. Rules that bite
-
-- No npm packages at runtime: Ledger installs the release as-is. Only
-  `node:*` built-ins, global `fetch`, and this repo's own files. (A
-  `package.json` here is only for running tests.)
-- Never edit a released migration; add the next `NNN_name.sql`.
-- Money is integer cents per currency; post to the books only with
-  `ctx.ledger.createJournalEntry(entry, req.user)`, with `links` to the
-  record it came from (Ledger ≥ 0.11.2).
-- AI goes through `ctx.llm` (stay provider-neutral: never branch on the
-  provider or model, validate `json()` data) and mail through `ctx.mail`
-  (Ledger ≥ 0.18.3), not `ctx.gmail`: no API keys, OAuth, IMAP or SMTP of
-  the module's own for those. The admin allows the module under Settings →
-  LLM API / Mail.
-- Every PDF the module makes or receives is filed with `ctx.documents`
-  (Ledger ≥ 0.19.0); keep only its id.
-- Bad input answers 4xx (`throw new ctx.HttpError(422, "…")`), never 500.
-
-## 3. Check before saying it works
+## Checks and tests
 
 ```sh
-npm test                      # this repo's own tests, if package.json has them
+npm test                      # node --test test/*.test.mjs, no database needed
 (pg_isready || service postgresql start) >/dev/null
 TEST_DATABASE_URL=postgres://postgres:postgres@127.0.0.1:5432/postgres \
-  sh .claude/skills/ledger-module/scripts/check.sh
+  sh scripts/check.sh         # Ledger's checker on this repo; add --serve 8098 to keep it running
 ```
 
-`check.sh` runs Ledger's checker on this repo: manifest, files, imports,
-migrations, then the module loaded into a real Ledger on a scratch database
-(every GET route, POST `{}` must give 4xx, UI, settings). Add `--serve 8098`
-to keep it running and test the real flows with `curl` and Playwright (it
-prints the session cookie). If PostgreSQL has no password yet:
-`runuser -u postgres -- psql -qc "ALTER USER postgres PASSWORD 'postgres'"`.
+- `scripts/check.sh` finds a Ledger checkout (`$LEDGER_DIR`, `../Accounting`,
+  `../Bookeeping`, `../ledger`, or a shallow clone in
+  `${TMPDIR:-/tmp}/ledger-for-modules`) and runs its checker,
+  `tools/modules/check-module.ts` (older Ledgers:
+  `.claude/skills/ledger-module/scripts/check-module.ts`).
+- `package.json` exists only for running tests: Sales has no dependencies
+  and is installed as-is.
+- Unit tests are `test/*.test.mjs` on the stand-in Ledger in `test/fake.mjs`
+  (`fakeBooks()`: in-memory books). Keep both Ledger paths covered where a
+  feature is feature-detected (see receivables and tags below).
 
-## Root mode (Ledger ≥ 0.21.1)
+## Releasing
 
-An admin can turn on root mode in Ledger. In it they can delete any account,
-journal entry, line or user and move a line to any account; entries may be
-unbalanced until root mode is left, and anything can be reversed later (the
-same ids come back). So an account, entry or user this module kept may be
-gone for a while: treat it as gone, don't fail, and don't delete the
-module's own records because of it. Also since 0.20.2 an entry's date can
-change and a bank line can sit in Ledger's Unreconciled clearing account for
-a while: read dates, accounts and amounts from the entry, not from a copy.
-
-Root gets the same power over this module's records. When `req.user.root`
-is true (needs `"ledger": ">=0.21.1"`), let the admin delete or change ANY
-record of the module, including ones normally protected, and only through
-Ledger, never with the module's own DELETE or UPDATE:
-
-- `await ctx.root.remove(req, table, id, "what was deleted")` and
-  `await ctx.root.update(req, table, id, { column: value }, summary)`: one
-  row of one of the module's tables with an `id` column. They answer 403
-  without root, log the action under Settings → Root log, and Ledger puts
-  the row back when the action or the whole root session is reversed.
-- Remove rows that hang off a row first, one by one (cascaded rows are not
-  kept). Don't post or reverse journal entries on a root delete.
-- `ctx.root.onCheck(async () => [...])` returns plain sentences for records
-  that are truly broken, `[]` when sound; root mode can't be left until then.
-- Show root controls only when the server says the user is in root mode,
-  marked "Root" in red.
-
-## 4. Release: push to `main`, without asking
-
-Pushing is part of finishing the work (see "Push to `main` without asking" above). Don't ask first.
-
-**Never push to the Ledger repository (`mastifdogo/Bookeeping`) while
-working on this module.** Push only to this repository. If the module needs
-a change in Ledger (a bug fix, a new `ctx` feature, a docs or checker fix),
-make it in a local Ledger checkout, tell the user what it is and why, and
-leave pushing it to them. The module must work without that change.
-
-1. Bump `version` in `ledger-module.json` (and note the change in the README).
-2. Commit and get it onto `main` (pull request and merge). **Don't create
-   tags or Releases by hand**: `.github/workflows/release.yml` tags
-   `v<version>` and creates the Release on each push to `main` that changes
-   `ledger-module.json`, if that version isn't released yet. Check the run
-   in the Actions tab; Actions → Release → Run workflow re-runs it without a
-   change. If it fails with "Resource not accessible by integration", the
-   user allows it once: Settings → Actions → General → Workflow permissions
-   → "Read and write permissions".
-3. Ledger installs it on its update schedule or with "Update modules now"
-   (Settings → Modules).
+- Bump `version` in `ledger-module.json` and note the change in the
+  README; `.github/workflows/release.yml` tags `v<version>` and makes the
+  Release on a push to `main` that changes the manifest.
 
 ## This module: Sales (`id: sales`, schema `mod_sales`)
 
@@ -145,8 +47,12 @@ payments to the books.
   `receivables`); `lib/` has `money.mjs`, `pdf.mjs` (PDF
   generation, no dependencies) and `mail.mjs` (its own SMTP client). Tests:
   `test/*.test.mjs` (`npm test`), with the stand-in Ledger in `test/fake.mjs`.
-- Needs Ledger ≥ 0.27.0 (the one file store, file tags, extracted data).
-  Account codes live only where Ledger renumbers
+- The manifest asks for `"ledger": ">=0.35.4"`; the floor of what Sales
+  relies on without feature detection is 0.27.0 (the one file store, file
+  tags, extracted data). Newer `ctx` features (customers' own accounts,
+  linked entries, shared tags) are feature-detected so `"ledger"` stays
+  lower; keep it that way.
+- Account codes live only where Ledger renumbers
   them: settings keys with "account" (`receivable_account_cad`, …) and text
   columns ending `_account` (`taxes.cad_payable_account`,
   `categories.cad_revenue_account`, and the USD ones). The API still shows

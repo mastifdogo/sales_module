@@ -554,7 +554,7 @@ PostgreSQL):
 
 ```sh
 TEST_DATABASE_URL=postgres://postgres:postgres@127.0.0.1:5432/postgres \
-  node .claude/skills/ledger-module/scripts/check-module.ts ../invoice-costumer-module
+  node tools/modules/check-module.ts ../invoice-costumer-module
 ```
 
 Add `--serve 8098` to keep it running and try it in a browser.
