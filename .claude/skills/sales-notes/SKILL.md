@@ -346,6 +346,35 @@ payments to the books.
   in `documents.mjs`. A matched deposit is linked (`matched_entry_id`); Sales
   posts only a move from the deposit's credit account to the account the
   invoice's receivable line sits in (see the receivables bullet).
+- Interac e-Transfers (0.25.0): `server/etransfers.mjs`, rules in
+  `lib/interac.mjs` (pure, tested in `test/etransfers.test.mjs`). Reads
+  mail with `ctx.gmail` (search `from:payments.interac.ca after:<epoch>`,
+  `raw` for headers, `message` for the body); Ledger needed no change.
+  Genuine = one From header at payments.interac.ca, and the TOPMOST
+  `Authentication-Results` (Gmail's, authserv `mx.google.com`) says
+  spf=pass, a dkim=pass signed by interac.ca, dmarc=pass with
+  header.from=payments.interac.ca; never trust results further down (a
+  forger can add them). `etransfer_mail` records every message looked at
+  (imported, skipped with the reason, outgoing), so none is read twice;
+  `etransfer_checks` keeps `last_checked_at` (the next search starts an
+  hour before it; a message that failed to read pulls it back) and
+  `running_since` (one check at a time). `etransfers` are unapplied
+  payments: applied = sum of the Sales payments in `payment_ids` (so a
+  removed payment puts it back), status open / applying / dismissed.
+  `etransfer_senders` remembers sender name (`senderKey()`) → customer,
+  written on every confirm; a name match (`guessCustomer`) is only a
+  suggestion. Suggestions (`suggestAllocations`) are worked out per
+  customer, oldest transfer first: exact, several invoices, split over
+  later transfers, oldest first; never stored. Confirm goes through
+  `pay.recordAll` or, when a deposit for the same amount within four days
+  is already in the books, `pay.applyDeposit` (no second deposit posted).
+  The schedule (`etransfer_check_hours`, default 1) runs only in
+  organizations where someone pressed Check for payments once, so books
+  sharing one Gmail account don't import the same transfer twice. Dashboard
+  to-do `etransfers`.
+- Owing (0.25.0): `server/owing.mjs`, `lib/reminder.mjs`. `GET /owing`,
+  `GET /owing/:id/reminder` (due within 7 days or overdue). Drafts only:
+  the page opens a `mailto:` link or copies it; Sales never sends one.
 - Organizations: documents and `ctx.settings` are per organization (Ledger
   ≥ 0.11.1). Background work (dashboard sync, startup recovery, the one-time
   settings copy) runs through `ctx.orgs.forEach`; a change syncs only its

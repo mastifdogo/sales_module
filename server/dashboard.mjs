@@ -56,6 +56,20 @@ export function dashboardSync(ctx, h, tags) {
 				link: openLink("payments"),
 			});
 		}
+		// e-Transfers from Gmail wait for a person to say who they're from and what they pay.
+		const transfers = await q(
+			`SELECT count(*)::int AS n FROM ${T("etransfers")} e
+			  WHERE e.status = 'open' AND e.amount_cents > coalesce((SELECT sum(p.amount_cents) FROM ${T("payments")} p WHERE p.id = ANY(e.payment_ids)), 0)`,
+		);
+		const et = transfers.rows[0]?.n ?? 0;
+		if (et > 0) {
+			todos.set("etransfers", {
+				title: `${et} e-Transfer${et === 1 ? "" : "s"} to match`,
+				body: "Payments received by Interac e-Transfer. Confirm who each is from and which invoices it pays; nothing is applied until you do.",
+				due: null,
+				link: openLink("payments"),
+			});
+		}
 		// Customers from before 0.7.0 wait for a person to approve moving them
 		// into Ledger's shared list of customers and vendors.
 		const unmoved = await q(`SELECT count(*)::int AS n FROM ${T("customers")} WHERE entity_id IS NULL`);
@@ -122,7 +136,7 @@ export function dashboardSync(ctx, h, tags) {
 		// A to-do whose document moved on (emailed, decided, deleted) is done.
 		for (const i of existing) {
 			if (wanted.has(i.key) || i.closed_at) continue;
-			if (/^(send|follow-up)-\d+$/.test(i.key) || i.key === "payment-suggestions" || i.key === "customer-imports" || i.key === "customers-move") await d.complete(i.key);
+			if (/^(send|follow-up)-\d+$/.test(i.key) || i.key === "payment-suggestions" || i.key === "etransfers" || i.key === "customer-imports" || i.key === "customers-move") await d.complete(i.key);
 		}
 	}
 

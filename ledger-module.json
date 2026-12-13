@@ -1,8 +1,8 @@
 {
   "id": "sales",
   "name": "Sales",
-  "version": "0.24.0",
-  "description": "Invoices, quotes, estimates and credit memos with GST and other sales taxes, customer records and sales categories that track to your revenue accounts. Emails PDFs through Ledger's mailbox, files them in Ledger's Documents, puts overdue invoices and follow-ups on the dashboard, and can post invoices and payments to the books.",
+  "version": "0.25.0",
+  "description": "Invoices, quotes, estimates and credit memos with GST and other sales taxes, customer records and sales categories that track to your revenue accounts. Emails PDFs through Ledger's mailbox, files them in Ledger's Documents, puts overdue invoices and follow-ups on the dashboard, and can post invoices and payments to the books. Imports Interac e-Transfers from Gmail as payments to match, and shows what each customer owes with reminders to send.",
   "ledger": ">=0.35.4",
   "server": "server.mjs",
   "ui": "ui",
@@ -25,7 +25,8 @@
       { "id": "quotes", "label": "Quotes", "page": "settings-quotes.html" },
       { "id": "estimates", "label": "Estimates", "page": "settings-estimates.html" },
       { "id": "taxes", "label": "Taxes", "page": "settings-taxes.html" },
-      { "id": "email", "label": "Email", "help": "How invoices, quotes and estimates are emailed.", "page": "settings-email.html" }
+      { "id": "email", "label": "Email", "help": "How invoices, quotes and estimates are emailed.", "page": "settings-email.html" },
+      { "id": "etransfers", "label": "e-Transfers", "help": "Interac e-Transfers read from Ledger's Gmail connection (an admin allows Sales to read mail under Settings → Mail → Gmail). Only genuine notifications from payments.interac.ca are imported; each waits on Sales' Payments tab for you to confirm." }
     ],
     "fields": [
       { "key": "business_name", "label": "Business name", "help": "Printed at the top of every invoice, quote and estimate." },
@@ -61,7 +62,8 @@
       { "key": "smtp_security", "label": "Encryption", "type": "select", "tab": "email", "options": [{"value": "tls", "label": "TLS (usually port 465)"}, {"value": "starttls", "label": "STARTTLS (usually port 587)"}, {"value": "none", "label": "None (local relay only)"}], "default": "starttls", "show_if": {"key": "email_via", "equals": "smtp"} },
       { "key": "smtp_username", "label": "Username", "tab": "email", "show_if": {"key": "email_via", "equals": "smtp"} },
       { "key": "smtp_password", "label": "Password", "type": "secret", "tab": "email", "help": "Many providers need an app password.", "show_if": {"key": "email_via", "equals": "smtp"} },
-      { "key": "from_email", "label": "Send from", "tab": "email", "help": "The sender address.", "show_if": {"key": "email_via", "equals": "smtp"} }
+      { "key": "from_email", "label": "Send from", "tab": "email", "help": "The sender address.", "show_if": {"key": "email_via", "equals": "smtp"} },
+      { "key": "etransfer_check_hours", "label": "Check every", "type": "number", "tab": "etransfers", "min": 0, "max": 24, "default": 1, "help": "Hours between checks of Gmail. 0: only when you press Check for payments. Checks start after the first one you run on the Payments tab." }
     ]
   }
 }

@@ -50,12 +50,13 @@ export function paymentRoutes(ctx, h, docs) {
 	}
 
 	/** Records one payment per allocation; if one fails, the ones before it are undone. */
-	async function recordAll(allocs, details, user) {
+	async function recordAll(allocs, details, user, onPayment = null) {
 		const done = [];
 		try {
 			for (const a of allocs) {
 				const pid = await docs.recordPayment(a.invoice.id, { ...details, amount: a.cents }, user);
 				done.push({ did: a.invoice.id, pid });
+				if (onPayment) await onPayment(pid);
 			}
 		} catch (e) {
 			for (const d of done.reverse()) await docs.deletePayment(d.did, d.pid, user).catch((err) => ctx.log.error("could not undo a payment", { err: err.message }));
@@ -419,7 +420,7 @@ export function paymentRoutes(ctx, h, docs) {
 	}
 
 	/** Applies a deposit that's already in the books to open invoices; returns what's left of it. */
-	async function applyDeposit(entryId, lineId, rawAllocations, method, user) {
+	async function applyDeposit(entryId, lineId, rawAllocations, method, user, onPayment = null) {
 		if (!isId(entryId) || !isId(lineId)) throw bad("entry_id and line_id are required");
 		const s = await loadSettings();
 		let entry;
@@ -475,6 +476,7 @@ export function paymentRoutes(ctx, h, docs) {
 								],
 							};
 				done.push({ did: a.invoice.id, pid: await docs.recordPayment(a.invoice.id, { ...details, amount: a.cents, posting }, user) });
+				if (onPayment) await onPayment(done.at(-1).pid);
 			}
 		} catch (e) {
 			for (const d of done.reverse()) await docs.deletePayment(d.did, d.pid, user).catch((err) => ctx.log.error("could not undo a payment", { err: err.message }));
@@ -520,4 +522,7 @@ export function paymentRoutes(ctx, h, docs) {
 		);
 		if (!rowCount) throw conflict("this suggestion was already applied or rejected, or doesn't exist");
 	});
+
+	// For e-Transfers (etransfers.mjs): the same invoices, checks and ways of applying a payment.
+	return { openInvoices, allocations, recordAll, deposits, applyDeposit };
 }

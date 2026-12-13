@@ -54,6 +54,27 @@ in Ledger's sidebar as **Sales**, with a hammer icon, and lets you:
 - **receive payments**: from a customer's page, enter what came in and it's
   spread over their open invoices, oldest first (you can change the split),
   and posted to the books. Partial payments are fine.
+- **import Interac e-Transfers from Gmail**: Sales reads the "You've
+  received $X from NAME and it has been automatically deposited"
+  notifications through Ledger's Gmail connection, every hour and when you
+  press **Check for payments** (Payments tab), and saves each as an
+  unapplied customer payment. Only genuine ones are imported: from
+  payments.interac.ca, and passing SPF, DKIM and DMARC as Gmail checked them
+  on arrival; anything else is listed under *Emails not imported* with the
+  reason, and so are transfers you sent. Each message is imported once, and
+  each check only looks at mail newer than the last. Under **Payments to
+  match** you confirm who sent it (Sales remembers the customer for that
+  bank name from then on) and which open invoices it pays: Sales suggests
+  the invoice owing exactly that amount, then invoices adding up to it, then
+  part of one invoice that several transfers pay together, then the oldest
+  first. **Confirm** takes the suggestion in one tap; **Change** lets you pick
+  the customer and amounts (part payments are fine, and what's left stays
+  unapplied to match later). Nothing is applied until you confirm.
+- **see what each customer owes** (Owing tab): unpaid and part-paid
+  invoices with what's owing, the due date and days overdue, a total per
+  customer and overall. For an invoice due within 7 days or overdue,
+  **Reminder** drafts a friendly email that you edit, then open in your mail
+  app or copy. Sales never sends reminders itself.
 - **match bank deposits** that are already in the books (e.g. imported from
   a statement) to the invoices they pay: exact matches by amount or invoice
   number, and, when an admin allows Sales under **Settings → LLM API**, Ledger's
@@ -135,6 +156,24 @@ businesses, invoice separately. Each organization's admins fill in
 
 ### Changes
 
+- **0.25.0**: Interac e-Transfers from Gmail, and the Owing tab. Sales
+  reads e-Transfer notifications through Ledger's Gmail connection (an
+  admin allows Sales to *read* mail under Settings → Mail → Gmail), keeps
+  only genuine ones (from payments.interac.ca, passing SPF, DKIM and DMARC)
+  and ignores transfers you sent. Each becomes an unapplied payment under
+  **Payments → Payments to match**, with the customer (remembered per
+  sender name once you confirm it) and the invoices it probably pays; one
+  tap confirms. Confirming records ordinary payments on the invoices: with
+  posting on, a bank deposit for the same amount already in the books
+  (within four days) is used instead of posting the money a second time,
+  else the payment is posted to the bank account as usual. Checks run
+  every hour (Settings → Sales → e-Transfers; 0 for only the button),
+  starting after the first time you press **Check for payments** in those
+  books, so two organizations don't both import the same mail. The first
+  check looks back 30 days. The new **Owing** tab lists each customer's
+  unpaid and part-paid invoices with days overdue and totals, and drafts
+  reminders for invoices due within a week or overdue, for you to send.
+  New tables only (migration 019); invoices and their totals are unchanged.
 - **0.24.0**: projects shared with Ledger (Ledger 0.46.0). Ledger now keeps
   one list of projects for every module (its **Projects** page). On such a
   Ledger each project in Sales stands for one there: adding, renaming,
@@ -436,7 +475,10 @@ documents, record payments and manage customers; viewers can only look.
      whether new lines get it by default.
 3. **Mail**: an admin connects a mailbox under **Settings → Mail** and
    ticks **Sales** under "may send". Until then the Email section says
-   what's missing.
+   what's missing. For Interac e-Transfers, Gmail must be connected under
+   **Settings → Mail → Gmail** with **Sales** ticked under "may read"; then
+   press **Check for payments** on Sales' Payments tab once. How often it
+   checks after that is under **Settings → Sales → e-Transfers**.
 4. Under **Sales → Categories**, add your sales categories and the revenue
    account each goes to. Lines without a category use the default revenue
    account.
@@ -516,6 +558,15 @@ login:
   deposit matches and save them as suggestions), `payments/suggestions`
   (list; `/:id/apply` with optional changed amounts, `/:id/reject`),
   `payments/apply` (apply a deposit the user picked)
+- `etransfers`: list (`?show=to_match|done|dismissed`; to match comes with
+  `customer`, `customer_source` (confirmed, remembered, suggested) and a
+  `suggestion` of invoices), `etransfers/status`, `etransfers/check` (the
+  button), `etransfers/skipped` (emails not imported, and why),
+  `etransfers/:id/suggest?customer_id=`, `etransfers/:id/confirm`
+  (`customer_id`, `allocations` `[{ invoice_id, amount }]`; left out: the
+  suggestion; `[]` only links the customer), `/:id/dismiss`, `/:id/restore`
+- `owing` (each customer's open invoices with owing, due date, days overdue
+  and totals) and `owing/:id/reminder` (a drafted reminder; nothing is sent)
 - `credit-memos`: list (`?status=open|applied|void`, `?customer_id=`,
   `?q=`, paged like the documents), create (`customer_id`, `amount`,
   `memo_date`, `currency`, `category_id`, `description`), read, update

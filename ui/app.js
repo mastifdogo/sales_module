@@ -241,6 +241,7 @@ const routes = [
 	[/^\/credit-memos\/(\d+)$/, (m) => creditMemoView(m[1])],
 	[/^\/categories$/, () => categoryList()],
 	[/^\/payments$/, () => paymentsView()],
+	[/^\/owing$/, () => owingView()],
 ];
 
 // The view is the address after "#" (#/invoices/31), so Ledger's Back button
@@ -2128,9 +2129,224 @@ async function matchDepositsDialog({ customer = null } = {}, done) {
 	);
 }
 
-/** Payments tab: suggested deposit matches waiting for a person to approve or reject them. */
+// ---- e-Transfers (Payments tab) ------------------------------------------------------------------
+
+const plural = (n, word) => `${n} ${word}${n === 1 ? "" : "s"}`;
+const amountText = (cents) => fmtDec(cents, 2).replace(/^(-?\d+)$/, "$1.00").replace(/\.(\d)$/, ".$10");
+
+let customersCache = null;
+async function customerOptions() {
+	customersCache ??= (await api("/customers")).data.map((c) => ({ id: c.id, name: c.company && c.company !== c.name ? `${c.name} (${c.company})` : c.name }));
+	return customersCache;
+}
+
+/** "Last checked 2:15 PM, 1 new" and what stops the checks, if anything. */
+function etransferStatusText(st) {
+	const parts = [];
+	if (st.gmail_problem) parts.push(st.gmail_problem);
+	if (st.last_checked_at) {
+		parts.push(`Last checked ${when(st.last_checked_at)}.`);
+		if (st.last?.error) parts.push(st.last.error);
+	} else if (!st.gmail_problem) parts.push("Not checked yet: press Check for payments to look through the last 30 days of mail.");
+	if (st.scheduled) parts.push(`Checks again every ${st.check_hours === 1 ? "hour" : plural(st.check_hours, "hour")}.`);
+	else if (st.last_checked_at && st.check_hours === 0) parts.push("Checks only when you press the button (Settings → Sales → e-Transfers).");
+	return parts.join(" ");
+}
+
+/** What a check found, in a sentence. */
+function checkResultText(r) {
+	const bits = [`${plural(r.imported, "new e-Transfer")}`];
+	if (r.outgoing) bits.push(`${r.outgoing} you sent (ignored)`);
+	if (r.skipped) bits.push(`${r.skipped} not imported (see Emails not imported)`);
+	return `Checked Gmail: ${bits.join(", ")}.`;
+}
+
+/** The suggested invoices of a transfer, as rows. */
+function allocationRows(sug) {
+	if (!sug) return null;
+	return h(
+		"div",
+		{},
+		sug.allocations.length
+			? scroll(h("table", { style: "margin-top:0.4rem" }, h("tbody", {}, sug.allocations.map((a) => h("tr", {}, h("td", {}, h("a", { href: `#/invoices/${a.invoice_id}` }, a.number)), h("td", { class: "num" }, money(a.amount_cents)))))))
+			: null,
+		h("div", { class: "hint" }, sug.reason, sug.allocations.length && sug.left_cents > 0 ? ` ${money(sug.left_cents)} stays unapplied.` : ""),
+	);
+}
+
+/**
+ * One e-Transfer to match: who it is from, what it probably pays, and
+ * Confirm (one tap), Change, or Not a payment. Nothing is applied before Confirm.
+ */
+function transferCard(t, reload) {
+	const status = h("div", { class: "actions" });
+	const who = t.customer
+		? h(
+				"div",
+				{},
+				"Customer: ",
+				h("a", { href: `#/customers/${t.customer.id}` }, t.customer.name),
+				t.customer_source === "suggested" ? h("span", { class: "hint" }, " (guessed from the name; confirming remembers it)") : null,
+				t.customer_source === "remembered" ? h("span", { class: "hint" }, " (remembered)") : null,
+			)
+		: h("div", { style: "color:var(--warn)" }, "Unknown sender: use Change to choose the customer. Sales remembers it for this name.");
+	const confirm = h(
+		"button",
+		{
+			class: "primary",
+			disabled: !t.customer || !t.suggestion?.allocations.length,
+			onclick: (e) =>
+				busy(e.currentTarget, async () => {
+					const r = await api(`/etransfers/${t.id}/confirm`, {
+						method: "POST",
+						body: { customer_id: t.customer.id, allocations: t.suggestion.allocations.map((a) => ({ invoice_id: a.invoice_id, amount: amountText(a.amount_cents) })) },
+					});
+					flash(`${money(t.remaining_cents)} from ${t.sender_name} applied to ${plural(r.recorded, "invoice")}.`);
+					reload();
+				}),
+		},
+		"Confirm",
+	);
+	status.append(
+		confirm,
+		h("button", { onclick: () => changeTransferDialog(t, reload).catch(fail) }, "Change"),
+		h(
+			"button",
+			{
+				class: "link",
+				onclick: (e) =>
+					busy(e.currentTarget, async () => {
+						await api(`/etransfers/${t.id}/dismiss`, { method: "POST", body: {} });
+						flash(`${t.sender_name}'s e-Transfer is set aside as not a customer payment.`);
+						reload();
+					}),
+			},
+			"Not a customer payment",
+		),
+	);
+	return h(
+		"div",
+		{ class: "card", style: "margin-bottom:0.6rem" },
+		h(
+			"div",
+			{},
+			h("strong", {}, money(t.remaining_cents, t.currency)),
+			" from ",
+			h("strong", {}, t.sender_name),
+			" · ",
+			t.date,
+			t.applied_cents > 0 ? h("span", { class: "hint" }, ` (${money(t.applied_cents)} of ${money(t.amount_cents)} applied already)`) : null,
+		),
+		t.message || t.reference ? h("div", { class: "muted" }, t.message ? `“${t.message}”` : "", t.message && t.reference ? " · " : "", t.reference ? `ref ${t.reference}` : "") : null,
+		who,
+		t.customer ? allocationRows(t.suggestion) : null,
+		status,
+	);
+}
+
+/** Choose the customer and the amounts for each of their open invoices (0 leaves one out). */
+async function changeTransferDialog(t, reload) {
+	const customers = await customerOptions();
+	const pick = select("customer_id", t.customer?.id ?? "", [["", "Choose the customer…"], ...customers.map((c) => [c.id, c.name])]);
+	const rowsBody = h("tbody");
+	const sum = h("p", { class: "hint" });
+	const inputs = new Map();
+	const err = h("p", { style: "color:var(--danger)", hidden: true });
+	const total = () => [...inputs.values()].reduce((s, inp) => s + (parseDec(inp.value || "0", 2) ?? 0n), 0n);
+	const showSum = () => {
+		const left = BigInt(t.remaining_cents) - total();
+		sum.textContent = left >= 0n ? `${money(total())} applied, ${money(left)} left unapplied.` : `That's ${money(-left)} more than the e-Transfer.`;
+	};
+	async function load() {
+		inputs.clear();
+		rowsBody.replaceChildren();
+		if (!pick.value) return void (sum.textContent = "");
+		const r = await api(`/etransfers/${t.id}/suggest?customer_id=${encodeURIComponent(pick.value)}`);
+		const by = new Map((r.suggestion?.allocations ?? []).map((a) => [String(a.invoice_id), a.amount_cents]));
+		if (!r.invoices.length) {
+			rowsBody.append(h("tr", {}, h("td", { colspan: 4, class: "muted" }, `${r.customer.name} has no open invoices in ${t.currency}. Save links the name to them; the payment stays unapplied.`)));
+		}
+		for (const i of r.invoices) {
+			const inp = input(`amt_${i.id}`, by.has(String(i.id)) ? amountText(by.get(String(i.id))) : "", { inputmode: "decimal", placeholder: "0.00", style: "max-width:7rem", "aria-label": `Amount for ${i.number}`, oninput: showSum });
+			inputs.set(String(i.id), inp);
+			rowsBody.append(h("tr", {}, h("td", {}, i.number), h("td", { class: "muted" }, `due ${i.due_date}`), h("td", { class: "num" }, money(i.balance_cents)), h("td", { class: "right" }, inp)));
+		}
+		showSum();
+	}
+	pick.addEventListener("change", () => load().catch(fail));
+	const save = h("button", {
+		class: "primary",
+		onclick: (e) =>
+			busy(e.currentTarget, async () => {
+				err.hidden = true;
+				if (!pick.value) throw new Error("Choose the customer first.");
+				const allocations = [...inputs].map(([id, inp]) => ({ invoice_id: Number(id), amount: inp.value.trim() || "0" })).filter((a) => parseDec(a.amount, 2) !== 0n);
+				try {
+					const r = await api(`/etransfers/${t.id}/confirm`, { method: "POST", body: { customer_id: Number(pick.value), allocations } });
+					closeDialog();
+					flash(r.recorded ? `Applied to ${plural(r.recorded, "invoice")}.` : "Customer saved; the payment stays unapplied.");
+					reload();
+				} catch (x) {
+					err.textContent = x.message;
+					err.hidden = false;
+				}
+			}),
+	}, "Confirm");
+	openDialog(
+		h("h2", {}, `${money(t.remaining_cents, t.currency)} from ${t.sender_name}`),
+		h("p", { class: "hint" }, "Who sent it? Sales remembers the customer for this name. Then the amount for each invoice it pays; a part payment is fine."),
+		field("Customer", pick),
+		scroll(h("table", { style: "margin-top:0.6rem" }, h("tbody", {}, rowsBody))),
+		sum,
+		err,
+		h("div", { class: "actions" }, save, h("button", { type: "button", onclick: closeDialog }, "Cancel")),
+	);
+	await load();
+}
+
+/** Lists that open on demand: matched, set aside, and emails that weren't imported. */
+function lazyDetails(title, loadRows) {
+	const body = h("div", {}, h("p", { class: "muted" }, "Loading…"));
+	let loaded = false;
+	return h(
+		"details",
+		{
+			style: "margin:0.5rem 0",
+			ontoggle: (e) => {
+				if (!e.currentTarget.open || loaded) return;
+				loaded = true;
+				loadRows()
+					.then((nodes) => body.replaceChildren(...nodes))
+					.catch((x) => body.replaceChildren(h("p", { style: "color:var(--danger)" }, x.message)));
+			},
+		},
+		h("summary", {}, title),
+		body,
+	);
+}
+
+/** Payments tab: e-Transfers to match, then bank deposits that may pay open invoices. */
 async function paymentsView() {
-	const [{ data }, settings] = await Promise.all([api("/payments/suggestions"), api("/settings")]);
+	const [{ data }, settings, st, transfers] = await Promise.all([api("/payments/suggestions"), api("/settings"), api("/etransfers/status"), api("/etransfers")]);
+	const reload = () => paymentsView().catch(fail);
+	const stLine = h("p", { class: "hint" }, etransferStatusText(st));
+	const tList = h("div");
+	const drawTransfers = (items) =>
+		tList.replaceChildren(
+			...(items.length ? items.map((t) => transferCard(t, reload)) : [h("p", { class: "muted" }, "No e-Transfers waiting.")]),
+		);
+	const check = h("button", {
+		class: "primary",
+		disabled: Boolean(st.gmail_problem),
+		onclick: (e) =>
+			busy(e.currentTarget, async () => {
+				const r = await api("/etransfers/check", { method: "POST", body: {} });
+				flash(checkResultText(r));
+				drawTransfers(r.data);
+				stLine.textContent = etransferStatusText(await api("/etransfers/status"));
+			}),
+	}, "Check for payments");
+
 	const note = h("p", { class: "hint" });
 	const list = h("div");
 	const draw = (items) =>
@@ -2140,7 +2356,6 @@ async function paymentsView() {
 				: [h("p", { class: "muted" }, "No suggestions waiting. Look for new matches to check recent bank deposits against open invoices.")]),
 		);
 	const look = h("button", {
-		class: "primary",
 		onclick: (e) =>
 			busy(e.currentTarget, async () => {
 				const r = await api("/payments/match", { method: "POST", body: {} });
@@ -2151,13 +2366,108 @@ async function paymentsView() {
 	note.textContent = settings.ai?.available
 		? "Matches come from exact rules and from Ledger's AI. Nothing is applied until you approve it."
 		: `Matches come from exact rules (amount, invoice number). ${settings.ai?.problem ?? ""}`;
+
+	const transferRows = (items, extra) =>
+		items.length
+			? [table(["Date", "From", "Customer", ["Amount", "num"], ""], items.map((t) => h("tr", {}, h("td", {}, t.date), h("td", {}, t.sender_name, t.message ? h("div", { class: "hint" }, `“${t.message}”`) : null), h("td", {}, t.customer?.name ?? "—"), h("td", { class: "num" }, money(t.amount_cents)), h("td", { class: "right" }, extra?.(t) ?? ""))))]
+			: [h("p", { class: "muted" }, "None.")];
 	render(
-		h("h1", {}, "Payments to review", h("span", { class: "spacer" }), look),
+		h("h1", {}, "Payments to match", h("span", { class: "spacer" }), check),
+		h("p", { class: "muted" }, "Interac e-Transfers deposited into your account, read from Gmail. Confirm who each is from and which invoices it pays; nothing is applied until you do."),
+		stLine,
+		tList,
+		lazyDetails("Matched e-Transfers", async () => transferRows((await api("/etransfers?show=done")).data)),
+		lazyDetails("Not customer payments", async () =>
+			transferRows((await api("/etransfers?show=dismissed")).data, (t) =>
+				h("button", { class: "link", onclick: (e) => busy(e.currentTarget, async () => (await api(`/etransfers/${t.id}/restore`, { method: "POST", body: {} }), reload())) }, "Put back"),
+			),
+		),
+		lazyDetails("Emails not imported", async () => {
+			const { data: rows } = await api("/etransfers/skipped");
+			return rows.length
+				? [
+						h("p", { class: "hint" }, "Emails from payments.interac.ca (or claiming to be) that Sales left alone. A failed authenticity check usually means a forged email: don't click its links."),
+						table(["Received", "Subject", "Why"], rows.map((r) => h("tr", {}, h("td", {}, when(r.received_at ?? r.checked_at)), h("td", {}, r.subject || "(no subject)", r.from_address ? h("div", { class: "hint" }, r.from_address) : null), h("td", { style: r.outcome === "skipped" && r.reason.startsWith("Failed") ? "color:var(--danger)" : "" }, r.reason)))),
+					]
+				: [h("p", { class: "muted" }, "None.")];
+		}),
+		h("h2", { style: "display:flex;align-items:center;gap:0.6rem;flex-wrap:wrap" }, "Bank deposits to review", h("span", { class: "spacer" }), look),
 		h("p", { class: "muted" }, "Bank deposits already in the books that may pay open invoices. Change an amount if it's not right, then Apply, or Reject it if the deposit isn't a payment for these invoices."),
 		note,
 		list,
 	);
+	drawTransfers(transfers.data);
 	draw(data);
+}
+
+// ---- what customers owe ----------------------------------------------------------------------------
+
+/** A reminder to edit, then copy or open in your own mail app. Sales doesn't send it. */
+async function reminderDialog(inv) {
+	const d = await api(`/owing/${inv.id}/reminder`);
+	const to = input("to", d.to, { type: "email", placeholder: "customer@example.com" });
+	const cc = input("cc", d.cc);
+	const subject = input("subject", d.subject);
+	const bodyText = textarea("body", d.body, { rows: 12 });
+	const mailto = () => {
+		const qs = [["cc", cc.value.trim()], ["subject", subject.value], ["body", bodyText.value]].filter(([, v]) => v).map(([k, v]) => `${k}=${encodeURIComponent(v)}`).join("&");
+		return `mailto:${encodeURIComponent(to.value.trim()).replace(/%40/g, "@").replace(/%2C/gi, ",")}${qs ? `?${qs}` : ""}`;
+	};
+	const open = h("a", { class: "button primary", href: mailto(), target: "_blank", rel: "noopener" }, "Open in my mail app");
+	for (const el of [to, cc, subject, bodyText]) el.addEventListener("input", () => open.setAttribute("href", mailto()));
+	const copy = h("button", {
+		type: "button",
+		onclick: async () => {
+			const text = `To: ${to.value}${cc.value ? `\nCc: ${cc.value}` : ""}\nSubject: ${subject.value}\n\n${bodyText.value}`;
+			try {
+				await navigator.clipboard.writeText(text);
+				flash("Reminder copied. Paste it into your email.");
+			} catch {
+				bodyText.select();
+				flash("Select-all is done: copy with Ctrl+C (⌘C), then paste it into your email.", "error");
+			}
+		},
+	}, "Copy");
+	openDialog(
+		h("h2", {}, `Reminder for ${inv.number}`),
+		h("p", { class: "hint" }, "Edit it as you like, then send it yourself from your mail app. Sales never sends reminders."),
+		h("div", { class: "grid" }, field("To", to), field("Cc", cc), field("Subject", subject, "wide"), field("Message", bodyText, "wide")),
+		h("div", { class: "actions" }, open, copy, h("button", { type: "button", onclick: closeDialog }, "Close")),
+	);
+}
+
+const totalsLine = (list) => (list.length ? list.map((x) => money(x.cents, x.currency)).join(" + ") : money(0));
+
+/** Owing tab: each customer's unpaid and part-paid invoices, how late, and a reminder for those due soon. */
+async function owingView() {
+	const r = await api("/owing");
+	const overdueText = (days) => (days > 0 ? `${plural(days, "day")} overdue` : "");
+	render(
+		h("h1", {}, "Owing"),
+		h("p", { class: "muted" }, r.customers.length ? `${plural(r.customers.length, "customer")} owe ${totalsLine(r.totals)}. Reminders are offered for invoices due within 7 days or overdue; you edit and send them yourself.` : "Nobody owes anything. Every issued invoice is paid."),
+		r.customers.map((c) =>
+			h(
+				"section",
+				{ style: "margin-bottom:1.25rem" },
+				h("h2", { style: "display:flex;align-items:center;gap:0.6rem;flex-wrap:wrap" }, h("a", { href: `#/customers/${c.id}` }, c.name), h("span", { class: "spacer" }), h("span", { class: "num" }, totalsLine(c.totals))),
+				table(
+					["Invoice", "Due", ["Overdue", "num"], ["Total", "num"], ["Owing", "num"], ""],
+					c.invoices.map((i) =>
+						h(
+							"tr",
+							{},
+							h("td", {}, h("a", { href: `#/invoices/${i.id}` }, i.number), i.part_paid ? h("span", { class: "badge open", style: "margin-left:0.4rem" }, "part paid") : null),
+							h("td", {}, i.due_date),
+							h("td", { class: "num", style: i.days_overdue > 0 ? "color:var(--warn)" : "" }, overdueText(i.days_overdue) || "—"),
+							h("td", { class: "num" }, money(i.total_cents)),
+							h("td", { class: "num" }, money(i.owing_cents, i.currency)),
+							h("td", { class: "right" }, i.reminder ? h("button", { onclick: () => reminderDialog(i).catch(fail) }, "Reminder") : ""),
+						),
+					),
+				),
+			),
+		),
+	);
 }
 
 // ---- categories ----------------------------------------------------------------------------------

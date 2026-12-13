@@ -11,8 +11,10 @@ import { customerRoutes } from "./server/customers.mjs";
 import { dashboardSync } from "./server/dashboard.mjs";
 import { copyDocumentSettings, documentSettingsRoutes } from "./server/document-settings.mjs";
 import { documentRoutes } from "./server/documents.mjs";
+import { etransferRoutes } from "./server/etransfers.mjs";
 import { mailHelpers } from "./server/email.mjs";
 import { moveSettings } from "./server/move-settings.mjs";
+import { owingRoutes } from "./server/owing.mjs";
 import { billableItems } from "./server/billable.mjs";
 import { paymentRoutes } from "./server/payments.mjs";
 import { projectRoutes } from "./server/projects.mjs";
@@ -42,7 +44,10 @@ export default async function register(ctx) {
 	catalogRoutes(routes, h);
 	const customers = customerRoutes(routes, h);
 	const docs = documentRoutes(routes, h, mail, tags);
-	paymentRoutes(routes, h, docs);
+	const pay = paymentRoutes(routes, h, docs);
+	// Interac e-Transfers from Ledger's Gmail connection, and what customers owe.
+	const etransfers = etransferRoutes(routes, h, docs, pay, dashboard);
+	owingRoutes(routes, h);
 	const creditMemos = creditMemoRoutes(routes, h);
 	rootRoutes(routes, h);
 	projectRoutes(routes, h, billableItems(ctx, h));
@@ -57,11 +62,13 @@ export default async function register(ctx) {
 		await docs.makeClearingAccounts(org);
 		await docs.recover(org);
 		await creditMemos.recover(org);
+		await etransfers.recover(org);
 	});
 	// An invoice tagged paid (or no longer) by a person or another module, on its entry or its
 	// filed PDF: its lists and reminders follow, in the organization it was tagged in.
 	tags.listen((org) => dashboard.schedule(org?.id));
 	// The first sync also tags the invoices issued before the tags existed.
 	dashboard.start();
+	etransfers.start();
 	ctx.log.info("sales module ready", { dashboard: Boolean(ctx.dashboard) });
 }
