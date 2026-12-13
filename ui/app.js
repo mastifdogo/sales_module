@@ -368,7 +368,6 @@ async function docList(kind, qs = new URLSearchParams()) {
 		),
 		hints.length ? h("ul", { class: "muted" }, hints) : null,
 		cards.length ? h("div", { class: "cards" }, cards) : null,
-		shared,
 		h("div", { class: "filters" }, seg, search),
 		scroll(
 			h(

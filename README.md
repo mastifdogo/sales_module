@@ -156,6 +156,8 @@ businesses, invoice separately. Each organization's admins fill in
 
 ### Changes
 
+- **0.25.1**: the Invoices, Quotes and Estimates lists load again (they
+  stopped with "shared is not defined" since 0.24.0).
 - **0.25.0**: Interac e-Transfers from Gmail, and the Owing tab. Sales
   reads e-Transfer notifications through Ledger's Gmail connection (an
   admin allows Sales to *read* mail under Settings → Mail → Gmail), keeps
