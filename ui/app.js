@@ -367,6 +367,7 @@ async function docList(kind, qs = new URLSearchParams()) {
 		),
 		hints.length ? h("ul", { class: "muted" }, hints) : null,
 		cards.length ? h("div", { class: "cards" }, cards) : null,
+		shared,
 		h("div", { class: "filters" }, seg, search),
 		scroll(
 			h(
@@ -1117,8 +1118,36 @@ const projectState = { status: "active", q: "" };
 async function projectList(qs = new URLSearchParams()) {
 	if (qs.has("status") && ["", "active", "closed"].includes(qs.get("status"))) projectState.status = qs.get("status");
 	const tbody = h("tbody");
+	// Ledger's shared projects (Ledger 0.46.0): the projects that aren't there yet are moved when a person asks.
+	const shared = h("div");
 	const load = async () => {
-		const { data } = await api(`/projects?${new URLSearchParams({ status: projectState.status, q: projectState.q })}`);
+		const { data, shared_projects, unlinked } = await api(`/projects?${new URLSearchParams({ status: projectState.status, q: projectState.q })}`);
+		shared.replaceChildren(
+			...(shared_projects
+				? [
+						h("p", { class: "muted" }, "Projects are shared with Ledger and its other modules (Ledger's Projects page): a change here or there shows in both."),
+						unlinked > 0 &&
+							h(
+								"div",
+								{ class: "actions" },
+								h("span", { class: "muted" }, `${unlinked} ${unlinked === 1 ? "project is" : "projects are"} only in Sales.`),
+								h(
+									"button",
+									{
+										onclick: (e) =>
+											busy(e.currentTarget, async () => {
+												if (!confirm(`Move ${unlinked} ${unlinked === 1 ? "project" : "projects"} to Ledger's Projects?\n\nEach is added there for its customer (or matched to the one there with the same name), and from then on its name, notes and status are kept there, where every module sees them. Its invoices, quotes and costs stay in Sales.`)) return;
+												const r = await api("/projects/to-ledger", { method: "POST", body: {} });
+												flash(r.failed.length ? `${r.moved} moved; not moved: ${r.failed.join("; ")}` : `${r.moved} moved to Ledger's Projects.`);
+												await load();
+											}),
+									},
+									"Move them to Ledger's Projects",
+								),
+							),
+					].filter(Boolean)
+				: []),
+		);
 		tbody.replaceChildren(
 			...(data.length
 				? data.map((p) =>

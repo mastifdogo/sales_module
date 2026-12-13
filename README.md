@@ -135,6 +135,15 @@ businesses, invoice separately. Each organization's admins fill in
 
 ### Changes
 
+- **0.24.0**: projects shared with Ledger (Ledger 0.46.0). Ledger now keeps
+  one list of projects for every module (its **Projects** page). On such a
+  Ledger each project in Sales stands for one there: adding, renaming,
+  closing or noting a project in Sales does it in Ledger's list, a change
+  made there (or in another module, such as Employees) shows in Sales, and
+  a project added there for a Sales customer appears in Sales. Projects made
+  before stay in Sales only until you press **Move them to Ledger's
+  Projects** on the Projects tab. A shared project can be closed but not
+  deleted. On an older Ledger nothing changes.
 - **0.23.2**: no back links on the pages ("← Customers", "← Invoices" and
   the like are gone): Ledger's own Back button, in its sidebar, now steps
   through the views of Sales as through Ledger's pages. Needs Ledger 0.35.4.
