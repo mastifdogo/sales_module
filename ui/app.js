@@ -711,8 +711,14 @@ async function billableDialog({ customerId, currency, invoiceId, projectId = nul
 	const body = h("div", {}, h("p", { class: "muted" }, "Looking for billable items…"));
 	openDialog(h("h2", {}, "Billable items"), body);
 	let r;
+	let markupDefault = 0;
 	try {
-		r = await api(`/customers/${customerId}/billable?${new URLSearchParams({ currency, ...(invoiceId ? { invoice: invoiceId } : {}) })}`);
+		const [found, settings] = await Promise.all([
+			api(`/customers/${customerId}/billable?${new URLSearchParams({ currency, ...(invoiceId ? { invoice: invoiceId } : {}) })}`),
+			api("/settings").catch(() => ({})),
+		]);
+		r = found;
+		markupDefault = Number(settings.billable_markup_percent) > 0 ? Number(settings.billable_markup_percent) : 0;
 	} catch (e) {
 		body.replaceChildren(h("p", { style: "color:var(--danger)" }, e.message), h("div", { class: "actions" }, h("button", { type: "button", onclick: closeDialog }, "Close")));
 		return;
@@ -736,6 +742,19 @@ async function billableDialog({ customerId, currency, invoiceId, projectId = nul
 	const boxes = items.map((it) => h("input", { type: "checkbox", checked: mine(it), "aria-label": `Bill ${it.description || it.date}` }));
 	const total = h("strong");
 
+	// Price: at cost, or with a markup (0.26.0). Starts from Settings → Sales → Accounts; chosen
+	// for each invoice. Credits are never marked up. Posting puts the markup on revenue.
+	const pricing = select("pricing", markupDefault > 0 ? "markup" : "cost", [["cost", "At cost"], ["markup", "With markup"]], { "aria-label": "Price" });
+	const markupIn = input("markup", String(markupDefault || 10), { type: "number", min: "0", max: "1000", step: "any", style: "width:6rem", "aria-label": "Markup percent" });
+	const markupBox = h("span", {}, markupIn, " %");
+	const markup = () => {
+		const m = Number(markupIn.value);
+		return pricing.value === "markup" && Number.isFinite(m) && m > 0 ? Math.min(m, 1000) : 0;
+	};
+	// A cost's price with the markup chosen, in whole cents (a price left empty stays empty).
+	const priced = (cents) => (cents === undefined || cents === null || cents === "" ? cents : String(Math.round((Number(cents) * (100 + markup())) / 100)));
+	const withMarkup = (line) => ({ ...line, unit_price_cents: priced(line.unit_price_cents) });
+
 	// Filters: a tag (from Ledger) and a date range. Only what's shown can be added.
 	const tagNames = [...new Set(items.flatMap((it) => it.tags ?? []))].sort();
 	const tagSel = select("tag", "", [["", "Any tag"], ...tagNames.map((t) => [t, t]), ["__none__", "No tags"]], { "aria-label": "Filter by tag" });
@@ -756,11 +775,15 @@ async function billableDialog({ customerId, currency, invoiceId, projectId = nul
 		});
 		const c = chosen();
 		const nRates = useRates.checked ? c.reduce((n, i) => n + (i.rates ?? []).length, 0) : 0;
-		total.textContent = `${c.length} of ${visible} shown selected${visible < items.length ? ` (${items.length - visible} hidden by the filters)` : ""} · ${money(c.reduce((n, i) => n + BigInt(i.amount_cents), 0n), currency)}${nRates ? ` · ${nRates} line${nRates === 1 ? "" : "s"} from item tags` : ""}`;
+		const atCost = c.reduce((n, i) => n + BigInt(i.amount_cents), 0n);
+		const billed = c.reduce((n, i) => n + BigInt(i.credit ? i.amount_cents : priced(i.amount_cents)), 0n);
+		total.textContent = `${c.length} of ${visible} shown selected${visible < items.length ? ` (${items.length - visible} hidden by the filters)` : ""} · ${money(atCost, currency)}${billed !== atCost ? ` at cost, about ${money(billed, currency)} with ${markup()}% markup` : ""}${nRates ? ` · ${nRates} line${nRates === 1 ? "" : "s"} from item tags` : ""}`;
+		markupBox.hidden = pricing.value !== "markup";
 		for (const b of buttons) b.disabled = c.length === 0;
 		all.checked = visible > 0 && items.every((it, i) => !shown(it) || boxes[i].checked);
 	};
-	tagSel.onchange = from.onchange = to.onchange = () => update();
+	tagSel.onchange = from.onchange = to.onchange = pricing.onchange = () => update();
+	markupIn.oninput = () => update();
 	const clear = h("button", { type: "button", class: "link", onclick: () => ((tagSel.value = ""), (from.value = ""), (to.value = ""), update()) }, "Clear filters");
 	const label = (it) => (it.credit ? creditLabel(it) : [it.description || "Billable item", it.date].join(" · "));
 	// Costs with rate items in Ledger (tag "rate": what was counted, how many, at what
@@ -792,11 +815,11 @@ async function billableDialog({ customerId, currency, invoiceId, projectId = nul
 			class: "primary",
 			onclick: () => {
 				const { byRates, credits, rest: c } = split(chosen());
-				const out = byRates.flatMap(rateLines);
+				const out = byRates.flatMap(rateLines).map(withMarkup);
 				if (c.length) {
 					const sum = c.reduce((n, i) => n + BigInt(i.amount_cents), 0n);
 					const description = c.length === 1 ? label(c[0]) : ["Billable items:", ...c.map((i) => `• ${label(i)} – ${money(i.amount_cents, currency)}`)].join("\n").slice(0, 1000);
-					out.push({ description, quantity_text: "1", unit_price_cents: sum.toString(), billed_ledger_line_ids: c.map((i) => i.line_id) });
+					out.push({ description, quantity_text: "1", unit_price_cents: priced(sum.toString()), billed_ledger_line_ids: c.map((i) => i.line_id) });
 				}
 				out.push(...credits.map(creditLine));
 				closeDialog();
@@ -809,7 +832,7 @@ async function billableDialog({ customerId, currency, invoiceId, projectId = nul
 				const byItem = new Set(split(chosen()).byRates);
 				closeDialog();
 				done(
-					chosen().flatMap((i) => (i.credit ? [creditLine(i)] : byItem.has(i) ? rateLines(i) : [{ description: label(i), quantity_text: "1", unit_price_cents: i.amount_cents, billed_ledger_line_ids: [i.line_id] }])),
+					chosen().flatMap((i) => (i.credit ? [creditLine(i)] : byItem.has(i) ? rateLines(i).map(withMarkup) : [{ description: label(i), quantity_text: "1", unit_price_cents: priced(i.amount_cents), billed_ledger_line_ids: [i.line_id] }])),
 					items,
 				);
 			},
@@ -829,6 +852,7 @@ async function billableDialog({ customerId, currency, invoiceId, projectId = nul
 			field("To", to),
 			h("div", { style: "align-self:end" }, clear),
 		),
+		h("div", { class: "filters" }, field("Price", pricing), h("div", { style: "align-self:end" }, markupBox)),
 		hasRates
 			? h(
 					"label",

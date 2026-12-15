@@ -155,6 +155,9 @@ export function helpers(ctx) {
 			default_tax_ids: defaults.rows.map((r) => r.id),
 			post_to_ledger: v.post_to_ledger === true,
 			accounts,
+			// Markup added to billable costs when they fill invoice lines (0.26.0): the picker starts
+			// with it and a person can change it for each invoice.
+			billable_markup_percent: Math.min(Math.max(num("billable_markup_percent", 0), 0), 1000),
 			billable_accounts: [1, 2, 3, 4, 5].map((n) => str(`billable_account_${n}`)).filter((c, i, all) => c && all.indexOf(c) === i),
 			email_via: v.email_via === "smtp" ? "smtp" : "gmail",
 			smtp_host: str("smtp_host"),

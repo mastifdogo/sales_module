@@ -156,6 +156,13 @@ businesses, invoice separately. Each organization's admins fill in
 
 ### Changes
 
+- **0.26.0**: markup on billable costs. The billable items picker has a
+  Price choice, *At cost* or *With markup* and a percentage, applied to the
+  lines it fills (credits are never marked up). It starts from the new
+  setting Settings → Sales → Accounts → *Markup (%)* (0: at cost). Posting
+  still clears the cost from “Billable costs to recharge” and puts the
+  markup on revenue. Inventory's “Used on a job” costs arrive here with
+  their quantity, unit and cost of one.
 - **0.25.1**: the Invoices, Quotes and Estimates lists load again (they
   stopped with "shared is not defined" since 0.24.0).
 - **0.25.0**: Interac e-Transfers from Gmail, and the Owing tab. Sales
